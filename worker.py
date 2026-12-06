@@ -1,29 +1,45 @@
 #!/usr/bin/env python3
-"""GitHub-Contents queue worker used by the TLP Runflare bot.
+"""GitHub Contents queue worker for TLP and other compatible bots.
 
-The bot writes requests/<uuid>.json and polls responses/<uuid>.json.
-This worker runs inside GitHub Actions, calls Gemini from the Actions runner,
-then writes the reply back to the same repository.
+Default queues (request -> response):
+  requests/          -> responses/
+  decision_requests/ -> decision_responses/
+  market_requests/   -> market_responses/
+  hunter37/requests/ -> hunter37/responses/
+
+Each request is a JSON object. See PROXY_PROTOCOL.md for the portable format.
+Legacy TLP requests using {api_key: base64, prompt, model} remain supported.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
 import logging
 import os
 import re
 import sys
 import time
+from collections import deque
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import requests
 
 GITHUB_API = "https://api.github.com"
-GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models"
-USER_AGENT = "TLP-GitHub-Proxy-Worker/2.0"
+DEFAULT_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+DEFAULT_GEMINI_INTERACTIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/interactions"
+DEFAULT_MODEL = "gemini-4-hydrogen"
+USER_AGENT = "TLP-GitHub-Proxy-Worker/3.0"
+DEFAULT_QUEUE_MAP = (
+    ("requests", "responses"),
+    ("decision_requests", "decision_responses"),
+    ("market_requests", "market_responses"),
+    ("hunter37/requests", "hunter37/responses"),
+)
+TRANSIENT_PROVIDER_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 
 
 def _env_float(name: str, default: float, minimum: float, maximum: float) -> float:
@@ -42,19 +58,60 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, value))
 
 
-def decode_api_key(encoded: Any) -> Optional[str]:
-    """Decode the base64 key format currently written by TLP's ai_service.py."""
-    if not isinstance(encoded, str) or not encoded.strip():
+def _safe_relative_path(value: str) -> Optional[str]:
+    value = str(value or "").strip().replace("\\", "/").strip("/")
+    if not value or any(part in ("", ".", "..") for part in value.split("/")):
         return None
+    if not re.fullmatch(r"[A-Za-z0-9_.\-/]+", value):
+        return None
+    return value
+
+
+def load_queue_map(value: Optional[str] = None) -> tuple[tuple[str, str], ...]:
+    """Load optional `inbox:outbox,inbox2:outbox2` configuration."""
+    value = os.getenv("PROXY_QUEUE_MAP", "") if value is None else value
+    if not value.strip():
+        return DEFAULT_QUEUE_MAP
+
+    pairs: list[tuple[str, str]] = []
+    seen_inboxes: set[str] = set()
+    for item in value.split(","):
+        if ":" not in item:
+            raise ValueError("PROXY_QUEUE_MAP entries must use inbox:outbox")
+        inbox_raw, outbox_raw = item.split(":", 1)
+        inbox = _safe_relative_path(inbox_raw)
+        outbox = _safe_relative_path(outbox_raw)
+        if not inbox or not outbox or inbox == outbox:
+            raise ValueError("PROXY_QUEUE_MAP contains an invalid directory pair")
+        if inbox in seen_inboxes:
+            raise ValueError("PROXY_QUEUE_MAP contains a duplicate inbox")
+        seen_inboxes.add(inbox)
+        pairs.append((inbox, outbox))
+    if not pairs:
+        raise ValueError("PROXY_QUEUE_MAP cannot be empty")
+    return tuple(pairs)
+
+
+def decode_base64_text(value: Any) -> Optional[str]:
+    """Decode standard or URL-safe Base64 UTF-8 text, including missing padding."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    compact = "".join(value.strip().split())
+    compact += "=" * ((4 - len(compact) % 4) % 4)
     try:
-        key = base64.b64decode(encoded.strip(), validate=True).decode("utf-8").strip()
-    except (binascii.Error, UnicodeDecodeError, ValueError):
+        decoded = base64.b64decode(compact.encode("ascii"), altchars=b"-_", validate=True)
+        return decoded.decode("utf-8").strip() or None
+    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, ValueError):
         return None
-    return key or None
+
+
+def decode_api_key(encoded: Any) -> Optional[str]:
+    """Backward-compatible decoder for the Base64 key used by earlier TLP bots."""
+    return decode_base64_text(encoded)
 
 
 def extract_gemini_text(payload: Any) -> str:
-    """Safely extract the text from a Gemini generateContent response."""
+    """Extract text from a Gemini generateContent response."""
     if not isinstance(payload, dict):
         return ""
     candidates = payload.get("candidates")
@@ -74,6 +131,150 @@ def extract_gemini_text(payload: Any) -> str:
     return "".join(pieces).strip()
 
 
+def extract_openai_text(payload: Any) -> str:
+    """Extract text from Chat Completions or Responses-style JSON."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("output_text", "reply", "response", "text"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+
+    choices = payload.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            message = choice.get("message") or choice.get("delta") or {}
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                pieces = [
+                    str(part.get("text", ""))
+                    for part in content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                ]
+                if "".join(pieces).strip():
+                    return "".join(pieces).strip()
+
+    output = payload.get("output")
+    if isinstance(output, list):
+        pieces: list[str] = []
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        pieces.append(part["text"])
+        if "".join(pieces).strip():
+            return "".join(pieces).strip()
+    return ""
+
+
+def _decode_request_document(raw: str) -> Any:
+    """Read ordinary JSON or a Base64-encoded JSON envelope."""
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        decoded = decode_base64_text(raw)
+        if not decoded:
+            raise ValueError("request file is neither JSON nor Base64 JSON")
+        value = json.loads(decoded)
+
+    if isinstance(value, dict):
+        # Portable optional envelope: {"encoding":"base64","data":"..."}.
+        has_request_fields = any(key in value for key in ("prompt", "text", "message", "api_key", "api_key_b64", "endpoint", "endpoint_b64"))
+        if isinstance(value.get("data"), str) and (str(value.get("encoding", "")).lower() == "base64" or not has_request_fields):
+            decoded = decode_base64_text(value["data"])
+            if not decoded:
+                raise ValueError("invalid Base64 request envelope")
+            value = json.loads(decoded)
+    return value
+
+
+def _first_value(data: dict[str, Any], names: tuple[str, ...]) -> Any:
+    for name in names:
+        value = data.get(name)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _read_text_field(
+    data: dict[str, Any],
+    plain_names: tuple[str, ...],
+    b64_names: tuple[str, ...] = (),
+    decode_plain_when_marked: bool = False,
+) -> Optional[str]:
+    encoded = _first_value(data, b64_names)
+    if encoded is not None:
+        return decode_base64_text(encoded)
+    value = _first_value(data, plain_names)
+    if not isinstance(value, str):
+        return None
+    if decode_plain_when_marked:
+        return decode_base64_text(value)
+    return value.strip() or None
+
+
+def _normalise_provider(provider: str, endpoint: str) -> str:
+    provider = (provider or "").strip().lower().replace("-", "_")
+    if provider in {"google", "gemini", "google_gemini", "gemini_generate_content"}:
+        if urlsplit(endpoint).path.rstrip("/").endswith("/interactions"):
+            return "gemini_interactions"
+        return "gemini"
+    if provider in {"gemini_interactions", "google_interactions", "interactions"}:
+        return "gemini_interactions"
+    if provider in {"openai", "openai_compatible", "chat_completions", "responses_api"}:
+        return "openai"
+    if provider in {"custom", "generic", "http", "rest"}:
+        return "generic"
+    if provider in {"", "auto"}:
+        provider = ""
+    if provider:
+        return "generic"
+    host = (urlsplit(endpoint).hostname or "").lower()
+    path = urlsplit(endpoint).path.lower()
+    if path.rstrip("/").endswith("/interactions"):
+        return "gemini_interactions"
+    if host == "generativelanguage.googleapis.com" or ":generatecontent" in path:
+        return "gemini"
+    if path.endswith("/chat/completions") or path.endswith("/responses"):
+        return "openai"
+    return "generic"
+
+
+def _validate_endpoint(endpoint: str) -> tuple[bool, str]:
+    """Require public HTTPS and optionally enforce AI_ALLOWED_HOSTS."""
+    try:
+        parsed = urlsplit(endpoint)
+        host = parsed.hostname or ""
+        if parsed.scheme.lower() != "https" or not host or parsed.username or parsed.password:
+            return False, "ENDPOINT_MUST_BE_HTTPS"
+        if parsed.fragment:
+            return False, "ENDPOINT_FRAGMENT_NOT_ALLOWED"
+        lowered = host.lower().rstrip(".")
+        if lowered in {"localhost", "localhost.localdomain"} or lowered.endswith((".localhost", ".local", ".internal")):
+            return False, "ENDPOINT_HOST_NOT_PUBLIC"
+        try:
+            ip = ipaddress.ip_address(lowered)
+            if not ip.is_global:
+                return False, "ENDPOINT_HOST_NOT_PUBLIC"
+        except ValueError:
+            pass
+        allow_raw = os.getenv("AI_ALLOWED_HOSTS", "").strip()
+        if allow_raw:
+            allowed = [x.strip().lower().lstrip(".") for x in allow_raw.split(",") if x.strip()]
+            if not any(lowered == item or lowered.endswith("." + item) for item in allowed):
+                return False, "ENDPOINT_HOST_NOT_ALLOWED"
+        return True, ""
+    except ValueError:
+        return False, "INVALID_ENDPOINT"
+
+
 class ProxyWorker:
     def __init__(
         self,
@@ -82,6 +283,7 @@ class ProxyWorker:
         branch: str = "main",
         session: Optional[requests.Session] = None,
         provider_session: Optional[requests.Session] = None,
+        queue_map: Optional[tuple[tuple[str, str], ...]] = None,
     ) -> None:
         if not token or not repository or "/" not in repository:
             raise ValueError("GH_TOKEN and GITHUB_REPOSITORY are required")
@@ -89,9 +291,8 @@ class ProxyWorker:
         self.token = token.strip()
         self.repository = repository.strip()
         self.branch = (branch or "main").strip()
-        # Keep GitHub credentials on a dedicated session. Never reuse this
-        # session for Gemini: a session-level Authorization header would leak
-        # the GitHub token to Google's API.
+        self.queue_map = queue_map or load_queue_map()
+        # GitHub credentials stay on a dedicated session and are never sent to AI providers.
         self.session = session or requests.Session()
         self.provider_session = provider_session or requests.Session()
         self.provider_session.headers.update({"User-Agent": USER_AGENT})
@@ -152,7 +353,10 @@ class ProxyWorker:
 
         if response.status_code != 200:
             if response.status_code in (401, 403):
-                self.log.error("GitHub contents read rejected: HTTP %s path=%s; check Actions token Contents: write permission", response.status_code, path)
+                self.log.error(
+                    "GitHub contents read rejected: HTTP %s path=%s; check Actions token Contents: write permission",
+                    response.status_code, path,
+                )
             return None, None, response.status_code
         try:
             data = response.json()
@@ -219,50 +423,235 @@ class ProxyWorker:
 
     @staticmethod
     def _provider_error(code: str) -> str:
-        # The TLP bot recognizes this marker and displays its generic outage notice.
-        # Never copy raw provider error bodies (which can contain sensitive details).
         return f"AI_BACKEND_UNAVAILABLE: {code}"
+
+    def _resolve_request(self, request_data: dict[str, Any]) -> tuple[str, str, str, str, dict[str, Any]]:
+        marked_base64 = str(request_data.get("encoding", "")).lower() == "base64"
+
+        key_b64 = _first_value(request_data, ("api_key_b64", "api_key_base64", "key_b64", "key_base64", "token_b64", "access_token_b64", "apiKeyBase64"))
+        raw_key = _first_value(request_data, ("api_key", "key", "apiKey", "token", "api_token", "access_token"))
+        if key_b64 is not None:
+            api_key = decode_base64_text(key_b64) or ""
+        elif raw_key is not None:
+            # Legacy TLP field `api_key` is Base64; accept a plain key as a portable fallback.
+            api_key = decode_api_key(raw_key) or (str(raw_key).strip() if not marked_base64 else "")
+        else:
+            api_key = ""
+        if not api_key:
+            api_key = (os.getenv("AI_API_KEY", "") or os.getenv("GEMINI_API_KEY", "")).strip()
+
+        prompt = _read_text_field(
+            request_data,
+            ("prompt", "text", "message", "input", "query", "question", "content"),
+            ("prompt_b64", "prompt_base64", "text_b64", "text_base64", "message_b64", "message_base64", "input_b64", "query_b64", "question_b64", "content_b64"),
+            decode_plain_when_marked=marked_base64,
+        ) or ""
+
+        endpoint = _read_text_field(
+            request_data,
+            ("endpoint", "api_url", "api_endpoint", "connection_url", "connect_url", "api_address", "connection_address", "url", "base_url", "address", "connection"),
+            ("endpoint_b64", "endpoint_base64", "api_url_b64", "api_url_base64", "api_endpoint_b64", "connection_url_b64", "connect_url_b64", "api_address_b64", "connection_address_b64", "url_b64", "base_url_b64"),
+            decode_plain_when_marked=marked_base64,
+        ) or (os.getenv("AI_ENDPOINT", "") or os.getenv("GEMINI_ENDPOINT", "")).strip()
+        if endpoint and not endpoint.lower().startswith(("https://", "http://")):
+            decoded_endpoint = decode_base64_text(endpoint)
+            if decoded_endpoint and decoded_endpoint.lower().startswith(("https://", "http://")):
+                endpoint = decoded_endpoint
+
+        supplied_model = _read_text_field(
+            request_data,
+            ("model", "model_name", "model_id"),
+            ("model_b64", "model_base64"),
+            decode_plain_when_marked=marked_base64,
+        )
+        model = str(supplied_model or os.getenv("AI_MODEL", DEFAULT_MODEL)).strip()
+        model = model.removeprefix("models/")
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{2,160}", model):
+            return api_key, prompt, endpoint, "invalid", {"model": model}
+
+        provider_value = _read_text_field(
+            request_data, ("provider", "provider_name"), ("provider_b64",),
+            decode_plain_when_marked=marked_base64,
+        ) or ""
+        provider = _normalise_provider(provider_value, endpoint)
+        raw_payload = _first_value(request_data, ("payload", "request_body", "body"))
+        payload_b64 = _first_value(request_data, ("payload_b64", "request_body_b64", "body_b64"))
+        if payload_b64 is not None:
+            decoded_payload = decode_base64_text(payload_b64)
+            try:
+                payload = json.loads(decoded_payload) if decoded_payload else None
+            except ValueError:
+                payload = None
+        elif isinstance(raw_payload, str):
+            try:
+                payload = json.loads(raw_payload)
+            except ValueError:
+                payload = None
+        else:
+            payload = raw_payload
+        if not isinstance(payload, dict):
+            payload = {}
+
+        auth_type = (_read_text_field(
+            request_data, ("auth_type",), ("auth_type_b64",),
+            decode_plain_when_marked=marked_base64,
+        ) or "").strip().lower()
+        supplied_provider = str(provider_value or "").strip().lower()
+        meta = {
+            "model": model,
+            "provider": provider,
+            "payload": payload,
+            "auth_type": auth_type,
+            "supplied_model": bool(supplied_model),
+            "provider_explicit": supplied_provider not in {"", "auto"},
+        }
+        return api_key, prompt, endpoint, provider, meta
+
+    @staticmethod
+    def _build_provider_url(endpoint: str, model: str, provider: str) -> str:
+        if not endpoint:
+            endpoint = DEFAULT_GEMINI_ENDPOINT
+        endpoint = endpoint.strip()
+        if "{model}" in endpoint:
+            return endpoint.replace("{model}", quote(model, safe=""))
+        parsed = urlsplit(endpoint)
+        path = parsed.path.rstrip("/")
+        if provider == "gemini_interactions":
+            if path.endswith("/interactions"):
+                return endpoint
+            if path.endswith("/v1beta") or path.endswith("/v1"):
+                new_path = path + "/interactions"
+            else:
+                new_path = path + "/v1beta/interactions"
+            return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ""))
+        if provider == "openai":
+            if path.endswith("/chat/completions") or path.endswith("/responses"):
+                return endpoint
+            new_path = path + "/chat/completions" if path else "/v1/chat/completions"
+            return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ""))
+        if provider == "gemini":
+            if path.endswith(":generateContent"):
+                return endpoint
+            if "/models/" in path:
+                return urlunsplit((parsed.scheme, parsed.netloc, path + ":generateContent", parsed.query, ""))
+            if path.endswith("/models"):
+                new_path = path + "/" + quote(model, safe="") + ":generateContent"
+            elif path.endswith("/v1beta") or path.endswith("/v1"):
+                new_path = path + "/models/" + quote(model, safe="") + ":generateContent"
+            else:
+                new_path = path + "/v1beta/models/" + quote(model, safe="") + ":generateContent"
+            return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ""))
+        return endpoint
+
+    @staticmethod
+    def _extract_generic_text(payload: Any, raw_text: str = "") -> str:
+        if isinstance(payload, str):
+            return payload.strip()
+        if isinstance(payload, dict):
+            text = extract_openai_text(payload)
+            if text:
+                return text
+            for key in ("data", "result"):
+                child = payload.get(key)
+                if isinstance(child, str) and child.strip():
+                    return child.strip()
+                if isinstance(child, dict):
+                    nested = extract_openai_text(child)
+                    if nested:
+                        return nested
+        return raw_text.strip()
 
     def generate_reply(self, request_data: Any) -> str:
         if not isinstance(request_data, dict):
             return self._provider_error("INVALID_REQUEST")
 
-        api_key = decode_api_key(request_data.get("api_key"))
-        if not api_key:
-            # Optional secure deployment path; current TLP versions still send api_key.
-            api_key = os.getenv("GEMINI_API_KEY", "").strip() or None
-        if not api_key:
+        api_key, prompt, endpoint, provider, meta = self._resolve_request(request_data)
+        if not api_key and meta.get("auth_type") != "none":
             return self._provider_error("MISSING_API_KEY")
-
-        prompt = request_data.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip():
+        if not prompt and not meta["payload"]:
             return self._provider_error("EMPTY_PROMPT")
-
-        model = str(request_data.get("model") or "gemini-3.5-flash-lite").strip()
-        if not re.fullmatch(r"[A-Za-z0-9._-]{2,120}", model):
+        if provider == "invalid":
             return self._provider_error("INVALID_MODEL")
 
-        payload = {"contents": [{"parts": [{"text": prompt[:180000]}]}]}
-        url = f"{GEMINI_API}/{quote(model, safe='')}:generateContent"
-        headers = {
-            "x-goog-api-key": api_key,
-            "Content-Type": "application/json",
-        }
+        model = meta["model"]
+        if not endpoint:
+            if provider == "gemini_interactions":
+                endpoint = DEFAULT_GEMINI_INTERACTIONS_ENDPOINT
+            elif provider in {"openai", "generic"} and meta.get("provider_explicit"):
+                return self._provider_error("MISSING_ENDPOINT")
+            elif meta.get("provider_explicit") or meta.get("supplied_model"):
+                # Preserve the previous TLP request format when it supplied a model.
+                endpoint = DEFAULT_GEMINI_ENDPOINT
+                provider = "gemini"
+            else:
+                # New clients with no explicit endpoint use Google's current Interactions API.
+                endpoint = DEFAULT_GEMINI_INTERACTIONS_ENDPOINT
+                provider = "gemini_interactions"
+        url = self._build_provider_url(endpoint, model, provider)
+        valid, reason = _validate_endpoint(url)
+        if not valid:
+            return self._provider_error(reason)
 
-        try:
-            response = self.provider_session.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=(8, 55),
-            )
-        except requests.RequestException as exc:
-            self.log.warning("Gemini request failed (%s)", type(exc).__name__)
+        custom_payload = meta["payload"]
+        if custom_payload:
+            payload = custom_payload
+        elif provider == "gemini":
+            payload = {"contents": [{"parts": [{"text": prompt[:180000]}]}]}
+        elif provider == "gemini_interactions":
+            payload = {"model": model, "input": prompt[:180000]}
+        elif provider == "openai":
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt[:180000]}],
+            }
+        else:
+            payload = {"model": model, "prompt": prompt[:180000]}
+
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        auth_type = meta["auth_type"]
+        if auth_type == "none":
+            pass
+        elif auth_type in {"x_api_key", "x-api-key"}:
+            headers["x-api-key"] = api_key
+        elif provider in {"gemini", "gemini_interactions"} or auth_type in {"google", "x_goog_api_key", "x-goog-api-key"}:
+            headers["x-goog-api-key"] = api_key
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        attempts = _env_int("PROVIDER_MAX_ATTEMPTS", 3, 1, 4)
+        response = None
+        for attempt in range(attempts):
+            try:
+                response = self.provider_session.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=(8, _env_int("PROVIDER_TIMEOUT_SECONDS", 55, 10, 120)),
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                self.log.warning("AI provider request failed (%s), attempt=%s/%s", type(exc).__name__, attempt + 1, attempts)
+                if attempt + 1 < attempts:
+                    time.sleep(min(2.0, 0.4 * (2 ** attempt)))
+                    continue
+                return self._provider_error("NETWORK")
+
+            if response.status_code in TRANSIENT_PROVIDER_STATUSES and attempt + 1 < attempts:
+                self.log.warning("AI provider returned HTTP %s; retrying attempt=%s/%s", response.status_code, attempt + 1, attempts)
+                retry_after = response.headers.get("Retry-After") if hasattr(response, "headers") else None
+                try:
+                    delay = min(3.0, max(0.25, float(retry_after))) if retry_after else min(2.0, 0.4 * (2 ** attempt))
+                except (TypeError, ValueError):
+                    delay = min(2.0, 0.4 * (2 ** attempt))
+                time.sleep(delay)
+                continue
+            break
+
+        if response is None:
             return self._provider_error("NETWORK")
 
-        if response.status_code != 200:
-            # Log the exact provider status and safe Google error fields so the
-            # host can diagnose auth/quota/model failures without leaking the key.
+        provider_name = "Gemini Interactions API" if provider == "gemini_interactions" else ("Gemini GenerateContent API" if provider == "gemini" else ("OpenAI-compatible API" if provider == "openai" else "Custom AI API"))
+        if not 200 <= response.status_code < 300:
             try:
                 payload_error = response.json().get("error", {})
             except Exception:
@@ -276,8 +665,10 @@ class ProxyWorker:
                     reason = str(detail.get("reason"))[:100]
                     break
             message = " ".join(str(payload_error.get("message") or "").split())[:220]
+            message = message.replace(api_key, "[redacted]") if api_key else message
             self.log.error(
-                "Gemini provider error: HTTP %s status=%s reason=%s message=%s",
+                "AI provider error: provider=%s HTTP=%s status=%s reason=%s message=%s",
+                provider_name,
                 response.status_code,
                 str(payload_error.get("status") or "-")[:80],
                 reason or "-",
@@ -288,14 +679,25 @@ class ProxyWorker:
         try:
             data = response.json()
         except ValueError:
-            self.log.warning("Gemini returned malformed JSON")
-            return self._provider_error("INVALID_PROVIDER_RESPONSE")
-
-        reply = extract_gemini_text(data)
+            data = None
+        raw_text = str(getattr(response, "text", "") or "")
+        if provider == "gemini":
+            reply = extract_gemini_text(data)
+        elif provider in {"gemini_interactions", "openai"}:
+            reply = extract_openai_text(data)
+        else:
+            reply = self._extract_generic_text(data, raw_text)
         if not reply:
-            self.log.warning("Gemini response contained no text candidate")
+            self.log.warning("AI provider response contained no usable text; provider=%s", provider_name)
             return self._provider_error("EMPTY_PROVIDER_RESPONSE")
         return reply[:30000]
+
+    def _response_directory_for(self, request_path: str) -> Optional[str]:
+        clean = request_path.strip("/")
+        for inbox, outbox in self.queue_map:
+            if clean.startswith(inbox.rstrip("/") + "/"):
+                return outbox
+        return None
 
     def process_request_file(self, request_path: str) -> bool:
         message_id = request_path.rsplit("/", 1)[-1].removesuffix(".json")
@@ -303,10 +705,13 @@ class ProxyWorker:
             self.log.warning("Skipping invalid queue filename")
             return False
 
-        response_path = f"responses/{message_id}.json"
+        response_directory = self._response_directory_for(request_path)
+        if not response_directory:
+            self.log.warning("Skipping request from unconfigured queue: %s", request_path)
+            return False
+        response_path = f"{response_directory}/{message_id}.json"
 
-        # If a previous run saved the reply but failed to delete the request,
-        # do not call Gemini twice.
+        # A committed response makes the operation idempotent if request deletion failed.
         _existing_response, _sha, response_status = self.get_text_file(response_path)
         if response_status == 200:
             self.delete_file(request_path)
@@ -322,10 +727,10 @@ class ProxyWorker:
             self.log.warning("Could not read queue item %s: HTTP %s", message_id, status)
             return False
 
-        request_data = None
+        request_data: Any = None
         try:
-            request_data = json.loads(raw_request)
-        except (ValueError, TypeError):
+            request_data = _decode_request_document(raw_request)
+        except (ValueError, TypeError, json.JSONDecodeError):
             reply = self._provider_error("INVALID_QUEUE_JSON")
         else:
             reply = self.generate_reply(request_data)
@@ -333,53 +738,81 @@ class ProxyWorker:
         error_code = ""
         if isinstance(reply, str) and reply.startswith("AI_BACKEND_UNAVAILABLE:"):
             error_code = reply.split(":", 1)[-1].strip()[:100]
+        if isinstance(request_data, dict):
+            request_model = str(request_data.get("model") or request_data.get("model_name") or request_data.get("model_id") or os.getenv("AI_MODEL", DEFAULT_MODEL))
+            request_provider = str(request_data.get("provider") or "")
+        else:
+            request_model = os.getenv("AI_MODEL", DEFAULT_MODEL)
+            request_provider = ""
         response_body = json.dumps({
+            "request_id": message_id,
+            "status": "error" if error_code else "ok",
+            "ok": not bool(error_code),
             "reply": reply,
+            "response": reply,
+            "answer": reply,
+            "result": reply,
             "error_code": error_code,
-            "model": str((request_data.get("model") if isinstance(request_data, dict) else "") or "gemini-3.5-flash-lite"),
-            "provider": "Gemini API",
+            "model": request_model,
+            "provider": request_provider or "auto",
         }, ensure_ascii=False)
         if not self.put_text_file(response_path, response_body):
-            # Keep the request for a later pass if saving the response fails.
             return False
 
         self.delete_file(request_path)
-        self.log.info("Processed queue item %s", message_id)
+        self.log.info("Processed queue item %s from %s -> %s", message_id, request_path.rsplit("/", 1)[0], response_directory)
         return True
 
     def process_pending_requests(self, max_batch: int = 12) -> int:
-        items = self.list_json_files("requests")
+        """Poll every configured inbox fairly, not just the root requests/ folder."""
+        if max_batch <= 0:
+            return 0
+        queues: list[deque[tuple[str, str]]] = []
+        for inbox, _outbox in self.queue_map:
+            items = self.list_json_files(inbox)
+            queue = deque(
+                (inbox, str(item.get("name", "")))
+                for item in items
+                if str(item.get("name", "")).lower().endswith(".json")
+            )
+            queues.append(queue)
+
         processed = 0
-        for item in items[:max_batch]:
-            name = str(item.get("name", ""))
-            if not name:
-                continue
-            if self.process_request_file(f"requests/{name}"):
-                processed += 1
+        while processed < max_batch:
+            did_work = False
+            for queue in queues:
+                if not queue or processed >= max_batch:
+                    continue
+                inbox, name = queue.popleft()
+                if not name or "/" in name or name in {".", ".."}:
+                    continue
+                did_work = True
+                if self.process_request_file(f"{inbox}/{name}"):
+                    processed += 1
+            if not did_work:
+                break
         return processed
 
     def run_forever(self) -> int:
-        """Poll this repository until the Ranflare controller switches away.
-
-        GitHub Actions is intentionally not allowed to restart itself. The bot
-        on Ranflare chooses the active repository, starts the next worker, then
-        cancels this run. This keeps exactly one configured repository active.
-        """
+        """Poll all queues until GitHub Actions rotates or stops this run."""
         poll_seconds = _env_float("POLL_SECONDS", 2.0, 1.0, 15.0)
         max_runtime = _env_int("WORKER_MAX_RUNTIME_SECONDS", 21300, 600, 21300)
         started = time.monotonic()
+        queues_text = ", ".join(f"{source}->{target}" for source, target in self.queue_map)
         self.log.info("TLP GitHub proxy worker started for %s (branch %s)", self.repository, self.branch)
-        self.log.info("Ranflare controls repository rotation; worker will not self-dispatch")
+        self.log.info("Queue map: %s", queues_text)
         self.log.info("Queue polling interval: %.1fs", poll_seconds)
 
         while True:
             elapsed = time.monotonic() - started
             if elapsed >= max_runtime:
-                self.log.warning("Worker reached its safety runtime limit; waiting for Ranflare rotation")
+                self.log.warning("Worker reached its safety runtime limit; a scheduled run can restart it")
                 return 0
             try:
-                self.process_pending_requests()
-            except Exception as exc:  # Keep the worker alive after an isolated item failure.
+                processed = self.process_pending_requests()
+                if processed:
+                    self.log.info("Queue cycle completed: processed=%s", processed)
+            except Exception as exc:
                 self.log.exception("Queue cycle failed (%s)", type(exc).__name__)
             remaining = max_runtime - (time.monotonic() - started)
             if remaining <= 0:
@@ -393,12 +826,12 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    token = os.getenv("GH_TOKEN", "").strip()
+    token = (os.getenv("GH_TOKEN", "") or os.getenv("GITHUB_TOKEN", "")).strip()
     repository = os.getenv("GITHUB_REPOSITORY", "").strip()
     branch = os.getenv("GITHUB_REF_NAME", "main").strip() or "main"
 
     if not token or not repository:
-        logging.error("Missing GH_TOKEN or GITHUB_REPOSITORY environment variable")
+        logging.error("Missing GH_TOKEN/GITHUB_TOKEN or GITHUB_REPOSITORY environment variable")
         return 2
 
     try:
