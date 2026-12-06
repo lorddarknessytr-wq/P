@@ -194,13 +194,36 @@ class ProxyWorkerTests(unittest.TestCase):
 
 
 
-    def test_github_actions_secret_can_supply_key_without_it_in_request_file(self):
-        provider = FakeProviderSession([FakeResponse(200, {"output_text": "secret fallback worked"})])
+    def test_api_key_must_be_sent_in_each_request_as_base64_not_from_actions_secret(self):
+        provider = FakeProviderSession([FakeResponse(200, {"output_text": "must not be called"})])
         worker, _gh, _provider = self.make_worker(provider)
         request = {"prompt": "hello"}
-        with patch.dict(os.environ, {"AI_API_KEY": "actions-secret"}, clear=False):
-            self.assertEqual(worker.generate_reply(request), "secret fallback worked")
-        self.assertEqual(provider.calls[0]["headers"]["x-goog-api-key"], "actions-secret")
+        with patch.dict(os.environ, {"AI_API_KEY": "ignored-env-key", "GEMINI_API_KEY": "ignored-env-key"}, clear=False):
+            reply = worker.generate_reply(request)
+        self.assertEqual(reply, "AI_BACKEND_UNAVAILABLE: MISSING_API_KEY")
+        self.assertEqual(provider.calls, [])
+
+    def test_jevstyle_payload_uses_per_request_base64_key_endpoint_and_bearer_auth(self):
+        jev_body = {
+            "model": "Jev-Style-2B-v4",
+            "answers": {"selection": {"choice": "72", "probabilities": {"72": 0.91, "73": 0.09}}},
+        }
+        provider = FakeProviderSession([FakeResponse(200, jev_body)])
+        worker, _gh, _provider = self.make_worker(provider)
+        request = {
+            "provider": "jevstyle",
+            "endpoint": "https://api.jevstyle.com/v1/systemone",
+            "api_key_b64": b64("jev-test-key"),
+            "auth_type": "bearer",
+            "model": "Jev-Style-2B-v4",
+            "payload": {"model": "Jev-Style-2B-v4", "state": "search", "questions": {"selection": {"type": "choice"}}},
+        }
+        reply = worker.generate_reply(request)
+        self.assertEqual(json.loads(reply), jev_body)
+        call = provider.calls[0]
+        self.assertEqual(call["url"], "https://api.jevstyle.com/v1/systemone")
+        self.assertEqual(call["headers"]["Authorization"], "Bearer jev-test-key")
+        self.assertEqual(call["json"], request["payload"])
 
     def test_generic_endpoint_can_be_configured_without_auth(self):
         provider = FakeProviderSession([FakeResponse(200, {"reply": "public endpoint"})])
@@ -264,6 +287,27 @@ class ProxyWorkerTests(unittest.TestCase):
             self.assertEqual(saved["request_id"], message_id)
             self.assertNotIn(f"{directory}/{message_id}.json", gh.files)
         self.assertGreaterEqual(len(provider.calls), 4)
+
+
+    def test_decision_queue_writes_matching_jevstyle_response_folder(self):
+        jev_body = {"answers": {"selection": {"choice": "72", "probabilities": {"72": 0.93}}}}
+        provider = FakeProviderSession([FakeResponse(200, jev_body)])
+        worker, gh, _provider = self.make_worker(provider)
+        request_id = "abcd1234-decision-queue"
+        request = {
+            "provider": "jevstyle",
+            "endpoint": "https://api.jevstyle.com/v1/systemone",
+            "api_key_b64": b64("jev-key"),
+            "auth_type": "bearer",
+            "model": "Jev-Style-2B-v4",
+            "payload": {"model": "Jev-Style-2B-v4", "state": "query", "questions": {"selection": {"type": "choice"}}},
+        }
+        gh.files[f"decision_requests/{request_id}.json"] = (json.dumps(request), "request-sha")
+        self.assertEqual(worker.process_pending_requests(max_batch=4), 1)
+        self.assertNotIn(f"decision_requests/{request_id}.json", gh.files)
+        saved = json.loads(gh.files[f"decision_responses/{request_id}.json"][0])
+        self.assertEqual(json.loads(saved["reply"]), jev_body)
+        self.assertTrue(saved["ok"])
 
     def test_process_queue_writes_response_then_deletes_request(self):
         worker, gh, _provider = self.make_worker()
@@ -370,8 +414,9 @@ class ProxyWorkerTests(unittest.TestCase):
         self.assertIn("decision_requests/*.json", workflow)
         self.assertIn("hunter37/requests/*.json", workflow)
         self.assertIn("schedule:", workflow)
-        self.assertIn("cancel-in-progress: true", workflow)
-        self.assertIn("AI_API_KEY: ${{ secrets.AI_API_KEY }}", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
+        self.assertNotIn("secrets.AI_API_KEY", workflow)
+        self.assertNotIn("secrets.GEMINI_API_KEY", workflow)
         self.assertIn("PROXY_QUEUE_MAP: ${{ vars.PROXY_QUEUE_MAP }}", workflow)
 
     def test_worker_exits_cleanly_at_runtime_limit(self):

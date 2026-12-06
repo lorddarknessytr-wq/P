@@ -304,6 +304,7 @@ class ProxyWorker:
         })
         self.log = logging.getLogger("tlp_proxy_worker")
         self.api_root = f"{GITHUB_API}/repos/{self.repository}"
+        self._last_queue_counts: Optional[dict[str, int]] = None
 
     def _contents_url(self, path: str) -> str:
         safe_path = "/".join(quote(part, safe="") for part in path.strip("/").split("/"))
@@ -437,8 +438,8 @@ class ProxyWorker:
             api_key = decode_api_key(raw_key) or (str(raw_key).strip() if not marked_base64 else "")
         else:
             api_key = ""
-        if not api_key:
-            api_key = (os.getenv("AI_API_KEY", "") or os.getenv("GEMINI_API_KEY", "")).strip()
+        # No Actions Secret fallback: authenticated requests must carry their own
+        # Base64 API key in the queue document (api_key_b64).
 
         prompt = _read_text_field(
             request_data,
@@ -710,6 +711,7 @@ class ProxyWorker:
             self.log.warning("Skipping request from unconfigured queue: %s", request_path)
             return False
         response_path = f"{response_directory}/{message_id}.json"
+        self.log.info("Processing request id=%s queue=%s", message_id, request_path.rsplit("/", 1)[0])
 
         # A committed response makes the operation idempotent if request deletion failed.
         _existing_response, _sha, response_status = self.get_text_file(response_path)
@@ -768,14 +770,27 @@ class ProxyWorker:
         if max_batch <= 0:
             return 0
         queues: list[deque[tuple[str, str]]] = []
+        counts: dict[str, int] = {}
         for inbox, _outbox in self.queue_map:
             items = self.list_json_files(inbox)
+            valid_items = [
+                item for item in items
+                if isinstance(item, dict)
+                and str(item.get("name", "")).lower().endswith(".json")
+            ]
+            counts[inbox] = len(valid_items)
             queue = deque(
                 (inbox, str(item.get("name", "")))
-                for item in items
-                if str(item.get("name", "")).lower().endswith(".json")
+                for item in valid_items
             )
             queues.append(queue)
+
+        # Emit a compact status only when queue counts change. This proves that
+        # the worker is scanning the folders without flooding the Actions log.
+        if counts != self._last_queue_counts:
+            summary = ", ".join(f"{name}={count}" for name, count in counts.items())
+            self.log.info("Queue scan: %s", summary)
+            self._last_queue_counts = dict(counts)
 
         processed = 0
         while processed < max_batch:
@@ -802,6 +817,7 @@ class ProxyWorker:
         self.log.info("TLP GitHub proxy worker started for %s (branch %s)", self.repository, self.branch)
         self.log.info("Queue map: %s", queues_text)
         self.log.info("Queue polling interval: %.1fs", poll_seconds)
+        self.log.info("Provider credentials: Base64 key must be included in each request; no Actions AI Secret is used")
 
         while True:
             elapsed = time.monotonic() - started
