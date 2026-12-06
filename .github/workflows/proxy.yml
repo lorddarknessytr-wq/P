@@ -1,14 +1,33 @@
-name: TLP Gemini Proxy Worker
+name: TLP AI Proxy Worker
 
-"on":
+on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [proxy_request]
+  push:
+    branches: [main]
+    paths:
+      - 'requests/*.json'
+      - 'requests/**/*.json'
+      - 'decision_requests/*.json'
+      - 'decision_requests/**/*.json'
+      - 'market_requests/*.json'
+      - 'market_requests/**/*.json'
+      - 'hunter37/requests/*.json'
+      - 'hunter37/requests/**/*.json'
+  schedule:
+    # The worker exits just before the six-hour Actions job limit.
+    # This scheduled run brings it back if no request event woke it sooner.
+    - cron: '17 */6 * * *'
 
 permissions:
   contents: write
 
 concurrency:
-  group: tlp-gemini-proxy-${{ github.ref }}
-  cancel-in-progress: false
+  group: tlp-ai-proxy-${{ github.ref }}
+  # A new inbox commit restarts the poller. Any in-flight request remains in
+  # its inbox until its response is committed, so the next run can resume it.
+  cancel-in-progress: true
 
 jobs:
   run-worker:
@@ -21,7 +40,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
           cache: pip
 
       - name: Install dependencies
@@ -32,6 +51,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
-          POLL_SECONDS: "2"
-          WORKER_MAX_RUNTIME_SECONDS: "21300"
+          POLL_SECONDS: '2'
+          WORKER_MAX_RUNTIME_SECONDS: '21300'
+          PROVIDER_MAX_ATTEMPTS: '3'
+          PROVIDER_TIMEOUT_SECONDS: '55'
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AI_ENDPOINT: ${{ vars.AI_ENDPOINT }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_ALLOWED_HOSTS: ${{ vars.AI_ALLOWED_HOSTS }}
+          PROXY_QUEUE_MAP: ${{ vars.PROXY_QUEUE_MAP }}
         run: python -u worker.py
