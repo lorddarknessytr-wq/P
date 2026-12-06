@@ -16,8 +16,6 @@ on:
       - 'hunter37/requests/*.json'
       - 'hunter37/requests/**/*.json'
   schedule:
-    # The worker exits just before the six-hour Actions job limit.
-    # This scheduled run brings it back if no request event woke it sooner.
     - cron: '17 */6 * * *'
 
 permissions:
@@ -25,9 +23,8 @@ permissions:
 
 concurrency:
   group: tlp-ai-proxy-${{ github.ref }}
-  # A new inbox commit restarts the poller. Any in-flight request remains in
-  # its inbox until its response is committed, so the next run can resume it.
-  cancel-in-progress: true
+  # Do not cancel a running provider request when a new queue file is committed.
+  cancel-in-progress: false
 
 jobs:
   run-worker:
@@ -55,10 +52,5 @@ jobs:
           WORKER_MAX_RUNTIME_SECONDS: '21300'
           PROVIDER_MAX_ATTEMPTS: '3'
           PROVIDER_TIMEOUT_SECONDS: '55'
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          AI_ENDPOINT: ${{ vars.AI_ENDPOINT }}
-          AI_MODEL: ${{ vars.AI_MODEL }}
-          AI_ALLOWED_HOSTS: ${{ vars.AI_ALLOWED_HOSTS }}
           PROXY_QUEUE_MAP: ${{ vars.PROXY_QUEUE_MAP }}
         run: python -u worker.py
