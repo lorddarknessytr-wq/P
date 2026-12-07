@@ -42,6 +42,118 @@ DEFAULT_QUEUE_MAP = (
 TRANSIENT_PROVIDER_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 
 
+def _json_body_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _clip_utf8(value: Any, max_bytes: int) -> str:
+    text = str(value or "").strip()
+    raw = text.encode("utf-8")
+    limit = max(0, int(max_bytes))
+    if len(raw) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+    clipped = raw[:limit].decode("utf-8", errors="ignore").rstrip()
+    cut = max(clipped.rfind(" "), clipped.rfind("،"), clipped.rfind("؛"), clipped.rfind(","))
+    if cut >= max(12, int(len(clipped) * 0.62)):
+        clipped = clipped[:cut]
+    return clipped.rstrip(" ،؛,.:-")
+
+
+def _compact_choice_payload(payload: Any, max_bytes: int) -> Optional[dict[str, Any]]:
+    """Return a smaller choice payload without deleting or renumbering options."""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        candidate = json.loads(json.dumps(payload, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return None
+    questions = candidate.get("questions")
+    if not isinstance(questions, dict):
+        return None
+
+    descriptors: list[tuple[dict[str, Any], str]] = []
+    for question in questions.values():
+        if not isinstance(question, dict):
+            continue
+        criteria = question.get("criteria")
+        if not isinstance(criteria, dict):
+            continue
+        for key, option in criteria.items():
+            if isinstance(option, dict) and isinstance(option.get("description"), str):
+                descriptors.append((option, "description"))
+            elif isinstance(option, str):
+                # String-valued criteria are also descriptions; keep the key.
+                descriptors.append((criteria, str(key)))
+    if not descriptors:
+        return None
+
+    limit = max(2048, int(max_bytes))
+    original_size = _json_body_size(candidate)
+    empty = json.loads(json.dumps(candidate, ensure_ascii=False))
+    empty_questions = empty.get("questions", {})
+    for question in empty_questions.values() if isinstance(empty_questions, dict) else []:
+        if not isinstance(question, dict):
+            continue
+        criteria = question.get("criteria")
+        if not isinstance(criteria, dict):
+            continue
+        for key, option in list(criteria.items()):
+            if isinstance(option, dict) and isinstance(option.get("description"), str):
+                option["description"] = ""
+            elif isinstance(option, str):
+                criteria[key] = ""
+    base_size = _json_body_size(empty)
+
+    if base_size >= limit:
+        # Preserve every option and code, but shorten unusually long prompt/name
+        # metadata before allocating remaining bytes to meaningful descriptions.
+        candidate["state"] = _clip_utf8(candidate.get("state", ""), min(1600, limit // 10))
+        for question in questions.values():
+            if not isinstance(question, dict):
+                continue
+            if "instructions" in question:
+                question["instructions"] = _clip_utf8(question.get("instructions", ""), min(3200, limit // 5))
+            criteria = question.get("criteria")
+            if isinstance(criteria, dict):
+                for option in criteria.values():
+                    if isinstance(option, dict) and "name" in option:
+                        option["name"] = _clip_utf8(option.get("name", ""), 180)
+        empty = json.loads(json.dumps(candidate, ensure_ascii=False))
+        for question in empty.get("questions", {}).values() if isinstance(empty.get("questions"), dict) else []:
+            if not isinstance(question, dict):
+                continue
+            criteria = question.get("criteria")
+            if isinstance(criteria, dict):
+                for key, option in list(criteria.items()):
+                    if isinstance(option, dict) and isinstance(option.get("description"), str):
+                        option["description"] = ""
+                    elif isinstance(option, str):
+                        criteria[key] = ""
+        base_size = _json_body_size(empty)
+
+    available = max(0, limit - base_size - 128)
+    per_description = max(0, available // max(1, len(descriptors)))
+    for option, field in descriptors:
+        option[field] = _clip_utf8(option.get(field, ""), per_description)
+
+    compacted_size = _json_body_size(candidate)
+    if compacted_size >= original_size:
+        return None
+
+    # When metadata alone is bigger than an aggressive retry budget, keep all
+    # option keys and shrink the remaining descriptions to empty rather than
+    # silently dropping candidates.
+    if compacted_size > limit:
+        for option, field in descriptors:
+            option[field] = ""
+        compacted_size = _json_body_size(candidate)
+    if compacted_size > limit:
+        return None
+    return candidate
+
+
 def _env_float(name: str, default: float, minimum: float, maximum: float) -> float:
     try:
         value = float(os.getenv(name, str(default)))
@@ -620,31 +732,59 @@ class ProxyWorker:
             headers["Authorization"] = f"Bearer {api_key}"
 
         attempts = _env_int("PROVIDER_MAX_ATTEMPTS", 3, 1, 4)
+        # Jev-style choice requests can exceed the provider's body limit after
+        # the full catalog is uploaded. Prepare smaller fallbacks in advance;
+        # every option/code/name remains present, only descriptions are reduced.
+        payload_variants = [payload]
+        if isinstance(payload, dict) and isinstance(payload.get("questions"), dict):
+            for target_bytes in (36000, 24000, 16000, 10000, 7000):
+                compact = _compact_choice_payload(payload, target_bytes)
+                if compact is not None:
+                    compact_size = _json_body_size(compact)
+                    if all(_json_body_size(item) != compact_size for item in payload_variants):
+                        payload_variants.append(compact)
+        variant_index = 0
+        transient_attempt = 0
         response = None
-        for attempt in range(attempts):
+        while variant_index < len(payload_variants):
             try:
                 response = self.provider_session.post(
                     url,
-                    json=payload,
+                    json=payload_variants[variant_index],
                     headers=headers,
                     timeout=(8, _env_int("PROVIDER_TIMEOUT_SECONDS", 55, 10, 120)),
                     allow_redirects=False,
                 )
             except requests.RequestException as exc:
-                self.log.warning("AI provider request failed (%s), attempt=%s/%s", type(exc).__name__, attempt + 1, attempts)
-                if attempt + 1 < attempts:
-                    time.sleep(min(2.0, 0.4 * (2 ** attempt)))
+                self.log.warning("AI provider request failed (%s), attempt=%s/%s", type(exc).__name__, transient_attempt + 1, attempts)
+                if transient_attempt + 1 < attempts:
+                    time.sleep(min(2.0, 0.4 * (2 ** transient_attempt)))
+                    transient_attempt += 1
                     continue
                 return self._provider_error("NETWORK")
 
-            if response.status_code in TRANSIENT_PROVIDER_STATUSES and attempt + 1 < attempts:
-                self.log.warning("AI provider returned HTTP %s; retrying attempt=%s/%s", response.status_code, attempt + 1, attempts)
+            if response.status_code == 413 and variant_index + 1 < len(payload_variants):
+                previous_size = _json_body_size(payload_variants[variant_index])
+                variant_index += 1
+                next_size = _json_body_size(payload_variants[variant_index])
+                transient_attempt = 0
+                self.log.warning(
+                    "AI provider returned HTTP 413; retrying compact choice payload bytes=%s->%s "
+                    "options=%s",
+                    previous_size, next_size,
+                    sum(len(q.get("criteria", {})) for q in payload_variants[variant_index].get("questions", {}).values() if isinstance(q, dict)),
+                )
+                continue
+
+            if response.status_code in TRANSIENT_PROVIDER_STATUSES and transient_attempt + 1 < attempts:
+                self.log.warning("AI provider returned HTTP %s; retrying attempt=%s/%s", response.status_code, transient_attempt + 1, attempts)
                 retry_after = response.headers.get("Retry-After") if hasattr(response, "headers") else None
                 try:
-                    delay = min(3.0, max(0.25, float(retry_after))) if retry_after else min(2.0, 0.4 * (2 ** attempt))
+                    delay = min(3.0, max(0.25, float(retry_after))) if retry_after else min(2.0, 0.4 * (2 ** transient_attempt))
                 except (TypeError, ValueError):
-                    delay = min(2.0, 0.4 * (2 ** attempt))
+                    delay = min(2.0, 0.4 * (2 ** transient_attempt))
                 time.sleep(delay)
+                transient_attempt += 1
                 continue
             break
 

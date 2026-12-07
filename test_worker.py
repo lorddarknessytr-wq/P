@@ -405,19 +405,51 @@ class ProxyWorkerTests(unittest.TestCase):
         self.assertIn("decision_responses/22222222-a.json", gh.files)
         self.assertIn("requests/11111111-b.json", gh.files)
 
-    def test_push_wakeup_and_recovery_schedule_are_configured(self):
+    def test_proxy_worker_is_dispatch_only_and_queue_commits_do_not_spawn_runs(self):
         from pathlib import Path
         workflow = (Path(__file__).parent / ".github" / "workflows" / "proxy.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", workflow)
-        self.assertIn("repository_dispatch:", workflow)
-        self.assertIn("push:", workflow)
-        self.assertIn("decision_requests/*.json", workflow)
-        self.assertIn("hunter37/requests/*.json", workflow)
-        self.assertIn("schedule:", workflow)
+        self.assertNotIn("repository_dispatch:", workflow)
+        self.assertNotIn("push:", workflow)
+        self.assertNotIn("schedule:", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertNotIn("secrets.AI_API_KEY", workflow)
         self.assertNotIn("secrets.GEMINI_API_KEY", workflow)
         self.assertIn("PROXY_QUEUE_MAP: ${{ vars.PROXY_QUEUE_MAP }}", workflow)
+
+    def test_provider_http_413_retries_with_compact_descriptions_and_keeps_all_options(self):
+        provider = FakeProviderSession([
+            FakeResponse(413, {"error": {"message": "request entity too large"}}),
+            FakeResponse(200, {"reply": "{\"ok\":true}"}),
+        ])
+        worker, _gh, _provider = self.make_worker(provider)
+        criteria = {
+            str(i): {
+                "code": str(i), "name": f"مود شماره {i}",
+                "description": ("این مود قابلیت اضافه کردن موجودات و ابزارهای تازه را دارد. " * 120),
+            }
+            for i in range(1, 91)
+        }
+        request = {
+            "provider": "jevstyle",
+            "endpoint": "https://api.jevstyle.com/v1/systemone",
+            "api_key_b64": b64("jev-test-key"),
+            "auth_type": "bearer",
+            "model": "Jev-Style-2B-v4",
+            "payload": {
+                "model": "Jev-Style-2B-v4", "state": "جست‌وجوی مود حیوانات",
+                "questions": {"selection": {"type": "choice", "instructions": "از بین گزینه ها انتخاب کن", "criteria": criteria}},
+            },
+        }
+        self.assertEqual(worker.generate_reply(request), "{\"ok\":true}")
+        self.assertEqual(len(provider.calls), 2)
+        original = provider.calls[0]["json"]["questions"]["selection"]["criteria"]
+        compacted = provider.calls[1]["json"]["questions"]["selection"]["criteria"]
+        self.assertEqual(set(compacted), set(original))
+        self.assertEqual(compacted["90"]["code"], "90")
+        self.assertEqual(compacted["90"]["name"], "مود شماره 90")
+        self.assertLess(len(json.dumps(provider.calls[1]["json"], ensure_ascii=False).encode("utf-8")),
+                        len(json.dumps(provider.calls[0]["json"], ensure_ascii=False).encode("utf-8")))
 
     def test_worker_exits_cleanly_at_runtime_limit(self):
         worker, _gh, _provider = self.make_worker()
