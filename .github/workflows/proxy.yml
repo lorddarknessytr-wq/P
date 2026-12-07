@@ -1,29 +1,17 @@
 name: TLP AI Proxy Worker
 
+# Start one persistent worker when the bot's proxy manager dispatches it.
+# Queue request/response commits intentionally do not trigger additional runs:
+# the already-running worker polls all configured queues every two seconds.
 on:
   workflow_dispatch:
-  repository_dispatch:
-    types: [proxy_request]
-  push:
-    branches: [main]
-    paths:
-      - 'requests/*.json'
-      - 'requests/**/*.json'
-      - 'decision_requests/*.json'
-      - 'decision_requests/**/*.json'
-      - 'market_requests/*.json'
-      - 'market_requests/**/*.json'
-      - 'hunter37/requests/*.json'
-      - 'hunter37/requests/**/*.json'
-  schedule:
-    - cron: '17 */6 * * *'
 
 permissions:
   contents: write
 
 concurrency:
-  group: tlp-ai-proxy-${{ github.ref }}
-  # Do not cancel a running provider request when a new queue file is committed.
+  group: tlp-ai-proxy-${{ github.repository }}-${{ github.ref }}
+  # Keep a single worker alive; do not cancel an in-flight provider request.
   cancel-in-progress: false
 
 jobs:
