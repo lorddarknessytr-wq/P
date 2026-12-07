@@ -451,6 +451,30 @@ class ProxyWorkerTests(unittest.TestCase):
         self.assertLess(len(json.dumps(provider.calls[1]["json"], ensure_ascii=False).encode("utf-8")),
                         len(json.dumps(provider.calls[0]["json"], ensure_ascii=False).encode("utf-8")))
 
+
+    def test_worker_never_truncates_string_option_names_on_http_413(self):
+        provider = FakeProviderSession([
+            FakeResponse(413, {"error": {"message": "request entity too large"}}),
+            FakeResponse(200, {"reply": "should-not-be-used"}),
+        ])
+        worker, _gh, _provider = self.make_worker(provider)
+        criteria = {str(i): f"Original GitHub filename for mod number {i}" for i in range(1, 91)}
+        request = {
+            "provider": "jevstyle",
+            "endpoint": "https://api.jevstyle.com/v1/systemone",
+            "api_key_b64": b64("jev-test-key"),
+            "auth_type": "bearer",
+            "model": "Jev-Style-2B-v4",
+            "payload": {
+                "model": "Jev-Style-2B-v4", "state": "find a mod",
+                "questions": {"selection": {"type": "choice", "instructions": "select closest filename", "criteria": criteria}},
+            },
+        }
+        reply = worker.generate_reply(request)
+        self.assertTrue(str(reply).startswith("AI_BACKEND_UNAVAILABLE: HTTP_413"))
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(provider.calls[0]["json"]["questions"]["selection"]["criteria"], criteria)
+
     def test_worker_exits_cleanly_at_runtime_limit(self):
         worker, _gh, _provider = self.make_worker()
         worker.process_pending_requests = lambda max_batch=12: 0

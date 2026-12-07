@@ -83,9 +83,8 @@ def _compact_choice_payload(payload: Any, max_bytes: int) -> Optional[dict[str, 
         for key, option in criteria.items():
             if isinstance(option, dict) and isinstance(option.get("description"), str):
                 descriptors.append((option, "description"))
-            elif isinstance(option, str):
-                # String-valued criteria are also descriptions; keep the key.
-                descriptors.append((criteria, str(key)))
+            # String-valued criteria are option labels (for this bot, exact
+            # GitHub filenames), not descriptions. Never truncate or erase them.
     if not descriptors:
         return None
 
@@ -102,8 +101,6 @@ def _compact_choice_payload(payload: Any, max_bytes: int) -> Optional[dict[str, 
         for key, option in list(criteria.items()):
             if isinstance(option, dict) and isinstance(option.get("description"), str):
                 option["description"] = ""
-            elif isinstance(option, str):
-                criteria[key] = ""
     base_size = _json_body_size(empty)
 
     if base_size >= limit:
@@ -129,8 +126,6 @@ def _compact_choice_payload(payload: Any, max_bytes: int) -> Optional[dict[str, 
                 for key, option in list(criteria.items()):
                     if isinstance(option, dict) and isinstance(option.get("description"), str):
                         option["description"] = ""
-                    elif isinstance(option, str):
-                        criteria[key] = ""
         base_size = _json_body_size(empty)
 
     available = max(0, limit - base_size - 128)
