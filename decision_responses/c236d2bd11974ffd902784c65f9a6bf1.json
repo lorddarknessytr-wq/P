@@ -1,0 +1,1 @@
+{"request_id": "c236d2bd11974ffd902784c65f9a6bf1", "status": "error", "ok": false, "reply": "AI_BACKEND_UNAVAILABLE: HTTP_413", "response": "AI_BACKEND_UNAVAILABLE: HTTP_413", "answer": "AI_BACKEND_UNAVAILABLE: HTTP_413", "result": "AI_BACKEND_UNAVAILABLE: HTTP_413", "error_code": "HTTP_413", "model": "Jev-Style-2B-v4", "provider": "jevstyle"}
