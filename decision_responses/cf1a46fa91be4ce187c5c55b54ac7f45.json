@@ -1,0 +1,1 @@
+{"request_id": "cf1a46fa91be4ce187c5c55b54ac7f45", "status": "error", "ok": false, "reply": "AI_BACKEND_UNAVAILABLE: HTTP_530", "response": "AI_BACKEND_UNAVAILABLE: HTTP_530", "answer": "AI_BACKEND_UNAVAILABLE: HTTP_530", "result": "AI_BACKEND_UNAVAILABLE: HTTP_530", "error_code": "HTTP_530", "model": "Jev-Style-2B-v4", "provider": "jevstyle"}
